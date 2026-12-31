@@ -1,5 +1,5 @@
 {
-  "max_items_per_source": 8,
+  "max_items_per_source": 5,
   "sources": [
     {
       "platform": "x",

@@ -39,9 +39,8 @@ UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
 
 SYND_URL = "https://syndication.twitter.com/srv/timeline-profile/screen-name/{handle}"
 KEEP_HOURS = 72
-FETCH_DELAY = 1.1          # 顺序请求，避免 syndication 端 429
-HTTP_TIMEOUT = 25
-RENDER_JOBS = 0            # 仅统计用
+FETCH_DELAY = 1.5          # 顺序请求，避免 syndication 端 429
+HTTP_TIMEOUT = 15
 
 
 # --------------------------------------------------------------------------- #
@@ -79,13 +78,14 @@ def _http_get(url: str, timeout: int = HTTP_TIMEOUT, retries: int = 3) -> tuple[
                 return r.status, r.read()
         except urllib.error.HTTPError as e:
             last = f"HTTP {e.code}"
-            if e.code in (429, 503):
-                time.sleep(8 * (i + 1))
+            if e.code in (429, 503) and i + 1 < retries:
+                time.sleep(10 * (i + 1))
                 continue
             return e.code, e.read()
         except Exception as e:
             last = f"{type(e).__name__}: {str(e)[:100]}"
-            time.sleep(2)
+            if i + 1 < retries:
+                time.sleep(1)
     raise RuntimeError(last)
 
 
@@ -179,19 +179,26 @@ def _avatar_data_uri(avatar_name: str | None, avatars: Path) -> str:
     return f"data:{ct};base64," + base64.b64encode(f.read_bytes()).decode()
 
 
+def _media_one(m: dict) -> tuple[str, str] | None:
+    u = m["url"] + ("?name=small" if m["type"] == "photo" else "")
+    try:
+        st, body = _http_get(u, timeout=10, retries=2)
+    except Exception:
+        return None
+    if st != 200 or len(body) < 400:
+        return None
+    ct = "image/png" if body[:4] == b"\x89PNG" else "image/jpeg"
+    return f"data:{ct};base64," + base64.b64encode(body).decode(), m["type"]
+
+
 def _media_data(tw: dict) -> list[tuple[str, str]]:
-    out = []
-    for m in _media_urls(tw):
-        u = m["url"] + ("?name=small" if m["type"] == "photo" else "")
-        try:
-            st, body = _http_get(u, timeout=20, retries=2)
-        except Exception:
-            continue
-        if st != 200 or len(body) < 400:
-            continue
-        ct = "image/png" if body[:4] == b"\x89PNG" else "image/jpeg"
-        out.append((f"data:{ct};base64," + base64.b64encode(body).decode(), m["type"]))
-    return out
+    urls = _media_urls(tw)
+    if not urls:
+        return []
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=min(4, len(urls))) as ex:
+        res = list(ex.map(_media_one, urls))
+    return [r for r in res if r]
 
 
 # --------------------------------------------------------------------------- #
@@ -280,32 +287,52 @@ def card_html(rec: dict, tw: dict, media: list[tuple[str, str]], avatar_uri: str
     )
 
 
-async def render_cards(jobs: list[dict], out: Path, avatars: Path) -> None:
+async def _render_worker(browser, queue: "asyncio.Queue", out: Path, avatars: Path, stats: dict) -> None:
+    ctx = await browser.new_context(viewport={"width": 640, "height": 900}, device_scale_factor=2)
+    page = await ctx.new_page()
+    try:
+        while True:
+            job = await queue.get()
+            if job is None:
+                return
+            rec, tw = job["rec"], job["tw"]
+            try:
+                media = await asyncio.to_thread(_media_data, tw)
+                avatar_uri = _avatar_data_uri(job.get("avatar"), avatars)
+                doc = card_html(rec, tw, media, avatar_uri)
+                await page.set_content(doc, wait_until="load")
+                await page.evaluate(
+                    "() => Promise.all([...document.images].map(i => i.complete ? 1 : new Promise(r => { i.onload = r; i.onerror = r; })))"
+                )
+                shot = out / "shots" / rec["screenshot_path"]
+                await page.locator("#card").screenshot(path=str(shot), animations="disabled", timeout=15000)
+                rec["sha256"] = _sha256(shot)
+            except Exception as e:
+                rec["_render_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+            stats["done"] += 1
+            if stats["done"] % 10 == 0 or stats["done"] == stats["total"]:
+                print(f"[render] {stats['done']}/{stats['total']} cards", flush=True)
+    finally:
+        await ctx.close()
+
+
+async def render_cards(jobs: list[dict], out: Path, avatars: Path, workers: int = 3) -> None:
     """jobs: [{"rec":..., "tw":..., "avatar":...}]；截图写入 out/shots/<screenshot_path>。"""
     if not jobs:
         return
+    q: asyncio.Queue = asyncio.Queue()
+    for j in jobs:
+        q.put_nowait(j)
+    stats = {"done": 0, "total": len(jobs)}
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True, args=[
             "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu",
         ])
-        ctx = await browser.new_context(viewport={"width": 640, "height": 900}, device_scale_factor=2)
-        page = await ctx.new_page()
         try:
-            for job in jobs:
-                rec, tw = job["rec"], job["tw"]
-                try:
-                    media = _media_data(tw)
-                    avatar_uri = _avatar_data_uri(job.get("avatar"), avatars)
-                    doc = card_html(rec, tw, media, avatar_uri)
-                    await page.set_content(doc, wait_until="load")
-                    await page.evaluate(
-                        "() => Promise.all([...document.images].map(i => i.complete ? 1 : new Promise(r => { i.onload = r; i.onerror = r; })))"
-                    )
-                    shot = out / "shots" / rec["screenshot_path"]
-                    await page.locator("#card").screenshot(path=str(shot), animations="disabled", timeout=15000)
-                    rec["sha256"] = _sha256(shot)
-                except Exception as e:
-                    rec["_render_error"] = f"{type(e).__name__}: {str(e)[:120]}"
+            n = max(1, min(workers, len(jobs)))
+            for _ in range(n):
+                q.put_nowait(None)
+            await asyncio.gather(*[_render_worker(browser, q, out, avatars, stats) for _ in range(n)])
         finally:
             await browser.close()
 
@@ -362,6 +389,7 @@ def collect(sources: list[dict], per_source: int, out: Path, prev_items: dict[st
         sid = f"x:{handle}"
         err = None
         items: list[dict] = []
+        t0 = time.time()
         try:
             tws = fetch_tweets(handle, per_source)
             if not tws:
@@ -408,6 +436,8 @@ def collect(sources: list[dict], per_source: int, out: Path, prev_items: dict[st
         except Exception as e:
             err = f"{type(e).__name__}: {str(e)[:180]}"
         results.append({"id": sid, "status": "ok" if not err else "error", "error": err, "items": items})
+        print(f"[fetch] {idx + 1}/{len(sources)} {sid} items={len(items)} "
+              f"status={'ok' if not err else 'ERR ' + (err or '')[:90]} {time.time() - t0:.1f}s", flush=True)
         if idx + 1 < len(sources):
             time.sleep(FETCH_DELAY)
     return results, jobs
