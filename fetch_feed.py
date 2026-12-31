@@ -198,7 +198,7 @@ def _find_instructions(obj, depth: int = 0):
     return None
 
 
-def _normalize_tweet(res: dict) -> dict | None:
+def _normalize_tweet(res: dict, via_rt: bool = False) -> dict | None:
     if not isinstance(res, dict):
         return None
     if res.get("__typename") == "TweetWithVisibilityResults":
@@ -208,7 +208,13 @@ def _normalize_tweet(res: dict) -> dict | None:
     if not leg.get("id_str") or not text_raw:
         return None
     if leg.get("retweeted_status_result") or text_raw.startswith("RT @"):
-        return None  # 只保留本人原创，跳过转推
+        # 转推：解析原推并归因到原作者（去重后保留，源头内容更完整）
+        rr = leg.get("retweeted_status_result") or {}
+        rr = rr.get("result") or {}
+        if rr.get("__typename") == "TweetWithVisibilityResults":
+            rr = rr.get("tweet") or {}
+        inner = _normalize_tweet(rr, via_rt=True)
+        return inner
     rng = leg.get("display_text_range")
     text = text_raw[:rng[1]] if isinstance(rng, list) and len(rng) == 2 and 0 <= rng[1] <= len(text_raw) else text_raw
     ents = leg.get("entities") or {}
@@ -242,6 +248,7 @@ def _normalize_tweet(res: dict) -> dict | None:
         "avatar_url": (user.get("avatar") or {}).get("image_url") or ucore.get("profile_image_url_https") or "",
         "verified_badge": 1 if (ver.get("verified") or vtype or blue) else 0,
         "verified_type": vtype or ("Blue" if blue else None),
+        "via_rt": via_rt,
     }
 
 
@@ -262,23 +269,39 @@ def fetch_user_tweets(client: XGuest, handle: str, per_source: int) -> list[dict
     for k in ("includePromotedContent", "withQuickPromoteEligibilityTweetFields", "withVoice"):
         if k in v:
             v[k] = False
-    d = client.gql("UserTweets", v, spec["features"], spec.get("fieldToggles"))
-    instr = _find_instructions((d.get("data") or {}).get("user") or {}) or []
     out, seen = [], set()
-    for ins in instr:
-        for e in ins.get("entries", []) or []:
-            eid = str(e.get("entryId") or "")
-            if not eid.startswith("tweet-"):
-                continue
-            res = (((e.get("content") or {}).get("itemContent") or {}).get("tweet_results") or {}).get("result")
-            tw = _normalize_tweet(res or {})
-            if not tw or tw["id_str"] in seen:
-                continue
-            # 只保留该账号本人的推文（排除转推、置顶重复、推荐）
-            if tw["screen_name"] and tw["screen_name"].lower() != handle.lower():
-                continue
-            seen.add(tw["id_str"])
-            out.append(tw)
+    for op in ("UserTweets", "UserOriginalsTimeline"):
+        if op not in client.cfg:
+            continue
+        spec = client.cfg[op]
+        v = dict(spec["variables"])
+        v["userId"] = uid
+        v["count"] = max(per_source * 3, 20)
+        for k in ("includePromotedContent", "withQuickPromoteEligibilityTweetFields", "withVoice", "withCommunity"):
+            if k in v:
+                v[k] = False
+        try:
+            d = client.gql(op, v, spec["features"], spec.get("fieldToggles"))
+        except Exception as e:
+            print(f"[fetch] {handle} {op} failed: {str(e)[:120]}", flush=True)
+            continue
+        instr = _find_instructions((d.get("data") or {}).get("user") or {}) or []
+        for ins in instr:
+            for e in ins.get("entries", []) or []:
+                eid = str(e.get("entryId") or "")
+                if not eid.startswith("tweet-"):
+                    continue
+                res = (((e.get("content") or {}).get("itemContent") or {}).get("tweet_results") or {}).get("result")
+                tw = _normalize_tweet(res or {})
+                if not tw or tw["id_str"] in seen:
+                    continue
+                # 非转推内容必须是本人推文（时间线里不应出现推荐）；转推已归因原作者，保留
+                if not tw.get("via_rt") and tw["screen_name"] and tw["screen_name"].lower() != handle.lower():
+                    continue
+                seen.add(tw["id_str"])
+                out.append(tw)
+                if len(out) >= per_source:
+                    break
             if len(out) >= per_source:
                 break
         if len(out) >= per_source:
@@ -352,8 +375,8 @@ body { margin: 0; background: #ffffff; }
 .media { border-radius: 16px; overflow: hidden; border: 1px solid #cfd9de; display: grid; gap: 2px; }
 .media.n2, .media.n3, .media.n4 { grid-template-columns: 1fr 1fr; }
 .mi { position: relative; background: #e7ecf0; overflow: hidden; }
-.mi img { display: block; width: 100%; height: 100%; max-height: 340px; object-fit: cover; }
-.media.n1 .mi img { max-height: 400px; }
+.mi img { display: block; width: 100%; height: auto; max-height: 510px; object-fit: contain; }
+.media.n2 .mi img, .media.n3 .mi img, .media.n4 .mi img { height: 300px; object-fit: cover; }
 .play { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 48px; height: 48px; border-radius: 50%; background: rgba(0,0,0,.6); display: flex; align-items: center; justify-content: center; }
 .footer { margin-top: 12px; color: #536471; font-size: 14px; }
 """

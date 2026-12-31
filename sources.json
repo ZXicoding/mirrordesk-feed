@@ -44,9 +44,9 @@
     {
       "platform": "x",
       "domain": "经济",
-      "handle": "SEC_News",
+      "handle": "SECGov",
       "display_name": "U.S. Securities and Exchange Commission",
-      "url": "https://x.com/SEC_News",
+      "url": "https://x.com/SECGov",
       "priority": 0
     },
     {
@@ -76,9 +76,9 @@
     {
       "platform": "x",
       "domain": "军事",
-      "handle": "DeptofDefense",
-      "display_name": "U.S. Department of Defense",
-      "url": "https://x.com/DeptofDefense",
+      "handle": "DeptofWar",
+      "display_name": "U.S. Department of War",
+      "url": "https://x.com/DeptofWar",
       "priority": 0
     },
     {
