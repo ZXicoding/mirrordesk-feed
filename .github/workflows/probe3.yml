@@ -1,0 +1,31 @@
+name: probe3
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Guest API + bundle queryId probe
+        run: python probe3.py
+      - name: Syndication + nitter probe
+        run: |
+          UA="Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+          for u in \
+            "https://syndication.twitter.com/srv/timeline-profile/screen-name/POTUS" \
+            "https://cdn.syndication.twimg.com/timeline/profile?screen_name=POTUS&showReplies=false&tweet_limit=20&lang=en" \
+            "https://nitter.privacydev.net/POTUS" \
+            "https://nitter.poast.org/POTUS" \
+            "https://nitter.tiekoetter.com/POTUS" \
+            "https://lightbrd.com/POTUS" \
+          ; do
+            code=$(curl -s -L --max-time 20 -A "$UA" -H "Accept: text/html,application/xhtml+xml" -o /tmp/o.bin -w '%{http_code} %{size_download}' "$u" || echo ERR)
+            echo "== $u -> $code"
+            head -c 160 /tmp/o.bin | tr '\n' ' '; echo
+          done
