@@ -1,0 +1,261 @@
+{
+  "max_items_per_source": 8,
+  "sources": [
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "POTUS",
+      "display_name": "The President of the United States",
+      "url": "https://x.com/POTUS",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "WhiteHouse",
+      "display_name": "The White House",
+      "url": "https://x.com/WhiteHouse",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "SecState",
+      "display_name": "U.S. Secretary of State",
+      "url": "https://x.com/SecState",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "经济",
+      "handle": "federalreserve",
+      "display_name": "Board of Governors of the Federal Reserve System",
+      "url": "https://x.com/federalreserve",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "经济",
+      "handle": "IMFNews",
+      "display_name": "International Monetary Fund",
+      "url": "https://x.com/IMFNews",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "经济",
+      "handle": "SEC_News",
+      "display_name": "U.S. Securities and Exchange Commission",
+      "url": "https://x.com/SEC_News",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "科技",
+      "handle": "elonmusk",
+      "display_name": "Elon Musk",
+      "url": "https://x.com/elonmusk",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "科技",
+      "handle": "sama",
+      "display_name": "Sam Altman",
+      "url": "https://x.com/sama",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "科技",
+      "handle": "OpenAI",
+      "display_name": "OpenAI",
+      "url": "https://x.com/OpenAI",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "军事",
+      "handle": "DeptofDefense",
+      "display_name": "U.S. Department of Defense",
+      "url": "https://x.com/DeptofDefense",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "军事",
+      "handle": "NATO",
+      "display_name": "NATO",
+      "url": "https://x.com/NATO",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "军事",
+      "handle": "US_SpaceForce",
+      "display_name": "U.S. Space Force",
+      "url": "https://x.com/US_SpaceForce",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "科技",
+      "handle": "drfeifei",
+      "display_name": "李飞飞 Fei-Fei Li",
+      "url": "https://x.com/drfeifei",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "科技",
+      "handle": "poteto",
+      "display_name": "土豆姐 Lauren Tan",
+      "url": "https://x.com/poteto",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "科技",
+      "handle": "justinsuntron",
+      "display_name": "孙宇晨 Justin Sun",
+      "url": "https://x.com/justinsuntron",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "科技",
+      "handle": "kaifulee",
+      "display_name": "李开复 Kai-Fu Lee",
+      "url": "https://x.com/kaifulee",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "科技",
+      "handle": "dotey",
+      "display_name": "宝玉 @dotey",
+      "url": "https://x.com/dotey",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "科技",
+      "handle": "op7418",
+      "display_name": "歸藏 guizang.ai",
+      "url": "https://x.com/op7418",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "MFA_China",
+      "display_name": "中国外交部发言人办公室",
+      "url": "https://x.com/MFA_China",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "StateDept",
+      "display_name": "美国国务院",
+      "url": "https://x.com/StateDept",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "mfa_russia",
+      "display_name": "俄罗斯外交部",
+      "url": "https://x.com/mfa_russia",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "KremlinRussia_E",
+      "display_name": "俄罗斯总统府（克里姆林宫英文官方）",
+      "url": "https://x.com/KremlinRussia_E",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "10DowningStreet",
+      "display_name": "英国首相府（唐宁街10号）",
+      "url": "https://x.com/10DowningStreet",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "FCDOGovUK",
+      "display_name": "英国外交部",
+      "url": "https://x.com/FCDOGovUK",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "Elysee",
+      "display_name": "法国总统府（爱丽舍宫）",
+      "url": "https://x.com/Elysee",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "francediplo",
+      "display_name": "法国外交部",
+      "url": "https://x.com/francediplo",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "JPN_PMO",
+      "display_name": "日本首相官邸",
+      "url": "https://x.com/JPN_PMO",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "MofaJapan_en",
+      "display_name": "日本外务省（英文）",
+      "url": "https://x.com/MofaJapan_en",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "PMOIndia",
+      "display_name": "印度总理办公室",
+      "url": "https://x.com/PMOIndia",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "EU_Commission",
+      "display_name": "欧盟委员会",
+      "url": "https://x.com/EU_Commission",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "EUCouncil",
+      "display_name": "欧盟理事会",
+      "url": "https://x.com/EUCouncil",
+      "priority": 0
+    },
+    {
+      "platform": "x",
+      "domain": "政治",
+      "handle": "UN",
+      "display_name": "联合国官方",
+      "url": "https://x.com/UN",
+      "priority": 0
+    }
+  ]
+}
