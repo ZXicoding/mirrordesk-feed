@@ -1,12 +1,12 @@
 """Fetch latest posts from whitelisted X sources and build a static feed.
 
-Runs on GitHub Actions. x.com itself is behind a Cloudflare challenge for
-datacenter IPs, but X's official syndication timeline endpoint
+Runs on GitHub Actions. x.com web and the syndication timeline are behind
+Cloudflare / IP rate limits for datacenter IPs, but X's guest GraphQL API
+(api.x.com) is reachable: guest token + UserByScreenName + UserTweets, with
+queryId/features taken from the community-maintained
+fa0311/twitter-openapi placeholder.json (a snapshot is bundled as x_graphql.json).
 
-    https://syndication.twitter.com/srv/timeline-profile/screen-name/<handle>
-
-returns the same tweet JSON (text, media, author, counts, timestamps) without
-auth. Each tweet is rendered into a Twitter-style card with Playwright and
+Each tweet is rendered into a Twitter-style card with Playwright and
 screenshotted, then published to the gh-pages branch (GitHub Pages):
 
     out/latest.json
@@ -29,6 +29,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -36,15 +37,22 @@ from playwright.async_api import async_playwright
 
 UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36")
+BEARER = ("AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA")
 
-SYND_URL = "https://syndication.twitter.com/srv/timeline-profile/screen-name/{handle}"
+CFG_URLS = [
+    "https://raw.githubusercontent.com/fa0311/twitter-openapi/main/src/config/placeholder.json",
+    "https://cdn.jsdelivr.net/gh/fa0311/twitter-openapi@main/src/config/placeholder.json",
+]
+CFG_SNAPSHOT = Path(__file__).with_name("x_graphql.json")
+
 KEEP_HOURS = 72
-FETCH_DELAY = 1.5          # 顺序请求，避免 syndication 端 429
 HTTP_TIMEOUT = 15
+SOURCE_DELAY = 0.8
+RENDER_WORKERS = 3
 
 
 # --------------------------------------------------------------------------- #
-# helpers
+# generic helpers
 # --------------------------------------------------------------------------- #
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
@@ -65,30 +73,6 @@ def _parse_ts(s: str | None) -> float:
         return 0.0
 
 
-def _http_get(url: str, timeout: int = HTTP_TIMEOUT, retries: int = 3) -> tuple[int, bytes]:
-    last = "request failed"
-    for i in range(retries):
-        req = urllib.request.Request(url, headers={
-            "User-Agent": UA,
-            "Accept": "text/html,application/xhtml+xml,application/json,*/*",
-            "Accept-Language": "en-US,en;q=0.9",
-        })
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.status, r.read()
-        except urllib.error.HTTPError as e:
-            last = f"HTTP {e.code}"
-            if e.code in (429, 503) and i + 1 < retries:
-                time.sleep(10 * (i + 1))
-                continue
-            return e.code, e.read()
-        except Exception as e:
-            last = f"{type(e).__name__}: {str(e)[:100]}"
-            if i + 1 < retries:
-                time.sleep(1)
-    raise RuntimeError(last)
-
-
 def _iso(created_at: str | None) -> str | None:
     try:
         dt = datetime.strptime(created_at or "", "%a %b %d %H:%M:%S %z %Y")
@@ -104,65 +88,215 @@ def _parse_dt(created_at: str | None) -> datetime | None:
         return None
 
 
-def _display_text(tw: dict) -> str:
-    ft = tw.get("full_text") or tw.get("text") or ""
-    rng = tw.get("display_text_range")
-    if isinstance(rng, list) and len(rng) == 2 and 0 <= rng[1] <= len(ft):
-        ft = ft[:rng[1]]
-    return ft.strip()
+def _http(url: str, headers: dict | None = None, method: str = "GET",
+          timeout: int = HTTP_TIMEOUT, retries: int = 2) -> tuple[int, bytes]:
+    last = "request failed"
+    for i in range(retries):
+        req = urllib.request.Request(url, method=method, headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            last = f"HTTP {e.code}"
+            if e.code in (429, 503) and i + 1 < retries:
+                time.sleep(3)
+                continue
+            return e.code, e.read()
+        except Exception as e:
+            last = f"{type(e).__name__}: {str(e)[:100]}"
+            if i + 1 < retries:
+                time.sleep(1)
+    raise RuntimeError(last)
 
 
-def _media_urls(tw: dict) -> list[dict]:
-    ents = (tw.get("extended_entities") or {}).get("media") or (tw.get("entities") or {}).get("media") or []
-    out = []
-    for m in ents:
+def _download(url: str, timeout: int = 12) -> bytes | None:
+    try:
+        st, body = _http(url, timeout=timeout, retries=2)
+    except Exception:
+        return None
+    return body if st == 200 else None
+
+
+# --------------------------------------------------------------------------- #
+# X guest GraphQL client
+# --------------------------------------------------------------------------- #
+class XGuest:
+    def __init__(self, cfg: dict):
+        self.cfg = cfg
+        self.gt = ""
+        self.refresh()
+
+    def refresh(self) -> None:
+        st, body = _http("https://api.x.com/1.1/guest/activate.json", {
+            "Authorization": f"Bearer {BEARER}", "User-Agent": UA,
+        }, method="POST", retries=3)
+        if st != 200:
+            raise RuntimeError(f"guest activate HTTP {st}")
+        self.gt = json.loads(body)["guest_token"]
+
+    def gql(self, op: str, variables: dict, features: dict, field_toggles: dict | None = None) -> dict:
+        spec = self.cfg[op]
+        qid = spec["queryId"]
+        q = urllib.parse.urlencode({
+            "variables": json.dumps(variables, separators=(",", ":")),
+            "features": json.dumps(features, separators=(",", ":")),
+            "fieldToggles": json.dumps(field_toggles or {}, separators=(",", ":")),
+        })
+        url = f"https://api.x.com/graphql/{qid}/{op}?{q}"
+        headers = {
+            "Authorization": f"Bearer {BEARER}", "x-guest-token": self.gt, "User-Agent": UA,
+            "x-twitter-active-user": "yes", "x-twitter-client-language": "en",
+            "Accept": "*/*", "Referer": "https://x.com/", "Origin": "https://x.com",
+        }
+        for attempt in range(2):
+            st, body = _http(url, headers, retries=1)
+            if st == 200:
+                return json.loads(body)
+            if st in (401, 403, 429) and attempt == 0:
+                self.refresh()
+                headers["x-guest-token"] = self.gt
+                time.sleep(2)
+                continue
+            raise RuntimeError(f"{op} HTTP {st}: {body[:120].decode('utf-8', 'ignore')}")
+        raise RuntimeError(f"{op} failed after guest refresh")
+
+
+def load_graphql_cfg() -> dict:
+    for u in CFG_URLS:
+        try:
+            st, body = _http(u, {"User-Agent": UA}, timeout=15, retries=1)
+            if st == 200 and len(body) > 10000:
+                cfg = json.loads(body)
+                if "UserByScreenName" in cfg and "UserTweets" in cfg:
+                    print(f"[cfg] queryId config from {u.split('/')[2]} ops={len(cfg)}", flush=True)
+                    return cfg
+        except Exception as e:
+            print(f"[cfg] fetch failed {u.split('/')[2]}: {type(e).__name__}", flush=True)
+    if CFG_SNAPSHOT.is_file():
+        cfg = json.loads(CFG_SNAPSHOT.read_text(encoding="utf-8"))
+        print(f"[cfg] fallback to bundled snapshot ops={len(cfg)}", flush=True)
+        return cfg
+    raise RuntimeError("no queryId config available")
+
+
+def _find_instructions(obj, depth: int = 0):
+    """Locate the timeline instructions list regardless of timeline/timeline_v2 wrapper."""
+    if depth > 6:
+        return None
+    if isinstance(obj, dict):
+        if isinstance(obj.get("instructions"), list):
+            return obj["instructions"]
+        for v in obj.values():
+            r = _find_instructions(v, depth + 1)
+            if r:
+                return r
+    elif isinstance(obj, list):
+        for v in obj[:4]:
+            r = _find_instructions(v, depth + 1)
+            if r:
+                return r
+    return None
+
+
+def _normalize_tweet(res: dict) -> dict | None:
+    if not isinstance(res, dict):
+        return None
+    if res.get("__typename") == "TweetWithVisibilityResults":
+        res = res.get("tweet") or {}
+    leg = res.get("legacy") or {}
+    text_raw = leg.get("full_text") or ""
+    if not leg.get("id_str") or not text_raw:
+        return None
+    if leg.get("retweeted_status_result") or text_raw.startswith("RT @"):
+        return None  # 只保留本人原创，跳过转推
+    rng = leg.get("display_text_range")
+    text = text_raw[:rng[1]] if isinstance(rng, list) and len(rng) == 2 and 0 <= rng[1] <= len(text_raw) else text_raw
+    ents = leg.get("entities") or {}
+    for u in ents.get("urls") or []:
+        short = u.get("url") or ""
+        if short:
+            text = text.replace(short, u.get("display_url") or u.get("expanded_url") or short)
+    text = html.unescape(text).strip()
+    ext = leg.get("extended_entities") or ents
+    media = []
+    for m in (ext.get("media") or [])[:4]:
         u = m.get("media_url_https")
         if not u:
             continue
-        out.append({"type": m.get("type") or "photo", "url": u})
-    return out[:4]
+        media.append({"type": "photo" if m.get("type") == "photo" else "video", "url": u})
+    user = ((res.get("core") or {}).get("user_results") or {}).get("result") or {}
+    ucore = user.get("core") or {}
+    ver = user.get("verification") or {}
+    vtype = ver.get("verified_type")
+    blue = bool(user.get("is_blue_verified"))
+    return {
+        "id_str": str(leg.get("id_str")),
+        "created_at": leg.get("created_at"),
+        "text": text,
+        "media": media,
+        "favorite_count": leg.get("favorite_count"),
+        "retweet_count": leg.get("retweet_count"),
+        "reply_count": leg.get("reply_count"),
+        "screen_name": ucore.get("screen_name") or "",
+        "name": ucore.get("name") or "",
+        "avatar_url": (user.get("avatar") or {}).get("image_url") or ucore.get("profile_image_url_https") or "",
+        "verified_badge": 1 if (ver.get("verified") or vtype or blue) else 0,
+        "verified_type": vtype or ("Blue" if blue else None),
+    }
 
 
-# --------------------------------------------------------------------------- #
-# syndication fetch
-# --------------------------------------------------------------------------- #
-def fetch_tweets(handle: str, per_source: int) -> list[dict]:
-    st, body = _http_get(SYND_URL.format(handle=handle))
-    if st != 200:
-        raise RuntimeError(f"HTTP {st}")
-    text = body.decode("utf-8", "ignore")
-    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>', text, re.S)
-    if not m:
-        raise RuntimeError("no __NEXT_DATA__ (页面结构变化)")
-    d = json.loads(m.group(1))
-    entries = ((d.get("props") or {}).get("pageProps") or {}).get("timeline", {}).get("entries") or []
+def fetch_user_tweets(client: XGuest, handle: str, per_source: int) -> list[dict]:
+    spec = client.cfg["UserByScreenName"]
+    v = dict(spec["variables"])
+    v["screen_name"] = handle
+    d = client.gql("UserByScreenName", v, spec["features"], spec.get("fieldToggles"))
+    result = ((d.get("data") or {}).get("user") or {}).get("result") or {}
+    if result.get("__typename") != "User" or not result.get("rest_id"):
+        raise RuntimeError(f"用户不可用（{result.get('__typename') or 'no result'}）")
+    uid = result["rest_id"]
+
+    spec = client.cfg["UserTweets"]
+    v = dict(spec["variables"])
+    v["userId"] = uid
+    v["count"] = max(per_source * 3, 20)
+    for k in ("includePromotedContent", "withQuickPromoteEligibilityTweetFields", "withVoice"):
+        if k in v:
+            v[k] = False
+    d = client.gql("UserTweets", v, spec["features"], spec.get("fieldToggles"))
+    instr = _find_instructions((d.get("data") or {}).get("user") or {}) or []
     out, seen = [], set()
-    for e in entries:
-        if e.get("type") != "tweet":
-            continue
-        tw = (e.get("content") or {}).get("tweet") or {}
-        tid = str(tw.get("id_str") or "")
-        if not tid or tid in seen:
-            continue
-        seen.add(tid)
-        out.append(tw)
+    for ins in instr:
+        for e in ins.get("entries", []) or []:
+            eid = str(e.get("entryId") or "")
+            if not eid.startswith("tweet-"):
+                continue
+            res = (((e.get("content") or {}).get("itemContent") or {}).get("tweet_results") or {}).get("result")
+            tw = _normalize_tweet(res or {})
+            if not tw or tw["id_str"] in seen:
+                continue
+            # 只保留该账号本人的推文（排除转推、置顶重复、推荐）
+            if tw["screen_name"] and tw["screen_name"].lower() != handle.lower():
+                continue
+            seen.add(tw["id_str"])
+            out.append(tw)
+            if len(out) >= per_source:
+                break
         if len(out) >= per_source:
             break
     return out
 
 
-def _avatar_for(handle: str, url: str | None, avatars: Path) -> str | None:
-    """按 handle 缓存头像（已存在则复用），返回文件名。"""
+# --------------------------------------------------------------------------- #
+# avatar / media helpers
+# --------------------------------------------------------------------------- #
+def _avatar_for(handle: str, url: str, avatars: Path) -> str | None:
     for ext in (".jpg", ".png"):
         if (avatars / f"{handle}{ext}").is_file():
             return f"{handle}{ext}"
     if not url:
         return None
-    try:
-        st, body = _http_get(url.replace("_normal", "_bigger"), timeout=20, retries=2)
-    except Exception:
-        return None
-    if st != 200 or len(body) < 300:
+    body = _download(url.replace("_normal", "_bigger"), timeout=12)
+    if not body or len(body) < 300:
         return None
     ext = ".png" if body[:4] == b"\x89PNG" else ".jpg"
     (avatars / f"{handle}{ext}").write_bytes(body)
@@ -181,23 +315,19 @@ def _avatar_data_uri(avatar_name: str | None, avatars: Path) -> str:
 
 def _media_one(m: dict) -> tuple[str, str] | None:
     u = m["url"] + ("?name=small" if m["type"] == "photo" else "")
-    try:
-        st, body = _http_get(u, timeout=10, retries=2)
-    except Exception:
-        return None
-    if st != 200 or len(body) < 400:
+    body = _download(u, timeout=10)
+    if not body or len(body) < 400:
         return None
     ct = "image/png" if body[:4] == b"\x89PNG" else "image/jpeg"
     return f"data:{ct};base64," + base64.b64encode(body).decode(), m["type"]
 
 
-def _media_data(tw: dict) -> list[tuple[str, str]]:
-    urls = _media_urls(tw)
-    if not urls:
+def _media_data(media: list[dict]) -> list[tuple[str, str]]:
+    if not media:
         return []
     from concurrent.futures import ThreadPoolExecutor
-    with ThreadPoolExecutor(max_workers=min(4, len(urls))) as ex:
-        res = list(ex.map(_media_one, urls))
+    with ThreadPoolExecutor(max_workers=min(4, len(media))) as ex:
+        res = list(ex.map(_media_one, media[:4]))
     return [r for r in res if r]
 
 
@@ -252,10 +382,9 @@ def _fmt_count(n) -> str:
 
 
 def card_html(rec: dict, tw: dict, media: list[tuple[str, str]], avatar_uri: str) -> str:
-    user = tw.get("user") or {}
-    name = html.escape(user.get("name") or rec["author_name"] or "")
-    handle = html.escape("@" + (user.get("screen_name") or rec["author_id"].lstrip("@")))
-    text = html.escape(_display_text(tw))
+    name = html.escape(tw.get("name") or rec["author_name"] or "")
+    handle = html.escape("@" + (tw.get("screen_name") or rec["author_id"].lstrip("@")))
+    text = html.escape(tw.get("text") or "")
     verified = CHECK_SVG if rec.get("verified_badge") else ""
     av = f'<img class="avatar" src="{avatar_uri}">' if avatar_uri else '<div class="avatar"></div>'
     media_html = ""
@@ -297,7 +426,7 @@ async def _render_worker(browser, queue: "asyncio.Queue", out: Path, avatars: Pa
                 return
             rec, tw = job["rec"], job["tw"]
             try:
-                media = await asyncio.to_thread(_media_data, tw)
+                media = await asyncio.to_thread(_media_data, tw.get("media") or [])
                 avatar_uri = _avatar_data_uri(job.get("avatar"), avatars)
                 doc = card_html(rec, tw, media, avatar_uri)
                 await page.set_content(doc, wait_until="load")
@@ -316,8 +445,7 @@ async def _render_worker(browser, queue: "asyncio.Queue", out: Path, avatars: Pa
         await ctx.close()
 
 
-async def render_cards(jobs: list[dict], out: Path, avatars: Path, workers: int = 3) -> None:
-    """jobs: [{"rec":..., "tw":..., "avatar":...}]；截图写入 out/shots/<screenshot_path>。"""
+async def render_cards(jobs: list[dict], out: Path, avatars: Path, workers: int = RENDER_WORKERS) -> None:
     if not jobs:
         return
     q: asyncio.Queue = asyncio.Queue()
@@ -341,7 +469,6 @@ async def render_cards(jobs: list[dict], out: Path, avatars: Path, workers: int 
 # merge / prune
 # --------------------------------------------------------------------------- #
 def merge_items(prev: list[dict], fresh: list[dict], shots_dir: Path) -> list[dict]:
-    """Keep recent previous items (whose screenshots still exist), overlay fresh ones."""
     cutoff = time.time() - KEEP_HOURS * 3600
     by_id: dict[str, dict] = {}
     for it in prev:
@@ -378,8 +505,8 @@ def prune_files(items: list[dict], out: Path) -> None:
 # --------------------------------------------------------------------------- #
 # main pipeline
 # --------------------------------------------------------------------------- #
-def collect(sources: list[dict], per_source: int, out: Path, prev_items: dict[str, dict]) -> tuple[list[dict], list[dict]]:
-    """顺序抓取各源，复用上一轮已有截图，返回 (results, render_jobs)。"""
+def collect(client: XGuest, sources: list[dict], per_source: int, out: Path,
+            prev_items: dict[str, dict]) -> tuple[list[dict], list[dict]]:
     shots = out / "shots"
     avatars = out / "avatars"
     results: list[dict] = []
@@ -391,16 +518,13 @@ def collect(sources: list[dict], per_source: int, out: Path, prev_items: dict[st
         items: list[dict] = []
         t0 = time.time()
         try:
-            tws = fetch_tweets(handle, per_source)
+            tws = fetch_user_tweets(client, handle, per_source)
             if not tws:
                 raise RuntimeError("时间线为空（账号受保护或无公开推文）")
             for tw in tws:
-                user = tw.get("user") or {}
-                real_handle = user.get("screen_name") or handle
+                real_handle = tw.get("screen_name") or handle
                 author_id = "@" + real_handle
-                message_id = str(tw.get("id_str") or "")
-                if not message_id:
-                    continue
+                message_id = tw["id_str"]
                 iid = item_id("x", author_id, message_id)
                 shot_name = f"x_{re.sub(r'[^A-Za-z0-9_-]', '_', author_id)}_{message_id}.png"
                 shot_path = shots / shot_name
@@ -410,9 +534,9 @@ def collect(sources: list[dict], per_source: int, out: Path, prev_items: dict[st
                     "platform": "x",
                     "domain": src.get("domain", "其他"),
                     "author_id": author_id,
-                    "author_name": user.get("name") or handle,
+                    "author_name": tw.get("name") or handle,
                     "message_id": message_id,
-                    "original_text": _display_text(tw),
+                    "original_text": tw["text"],
                     "translated_text": None,
                     "translation_status": "pending",
                     "screenshot_path": shot_name,
@@ -420,13 +544,12 @@ def collect(sources: list[dict], per_source: int, out: Path, prev_items: dict[st
                     "source_url": f"https://x.com/{real_handle}/status/{message_id}",
                     "posted_at": _iso(tw.get("created_at")),
                     "fetched_at": now_iso(),
-                    "verified_badge": 1 if (user.get("is_blue_verified") or user.get("verified_type")) else 0,
-                    "verified_type": user.get("verified_type") or ("Blue" if user.get("is_blue_verified") else None),
-                    "avatar_path": _avatar_for(real_handle, user.get("profile_image_url_https"), avatars),
+                    "verified_badge": tw["verified_badge"],
+                    "verified_type": tw["verified_type"],
+                    "avatar_path": _avatar_for(real_handle, tw.get("avatar_url") or "", avatars),
                     "proxy": "",
                 }
                 if shot_path.is_file() and shot_path.stat().st_size > 400:
-                    # 上一轮截图已复制过来，直接复用
                     rec["sha256"] = prev.get("sha256") if prev and prev.get("sha256") else _sha256(shot_path)
                     if prev and prev.get("fetched_at"):
                         rec["fetched_at"] = prev["fetched_at"]
@@ -439,7 +562,7 @@ def collect(sources: list[dict], per_source: int, out: Path, prev_items: dict[st
         print(f"[fetch] {idx + 1}/{len(sources)} {sid} items={len(items)} "
               f"status={'ok' if not err else 'ERR ' + (err or '')[:90]} {time.time() - t0:.1f}s", flush=True)
         if idx + 1 < len(sources):
-            time.sleep(FETCH_DELAY)
+            time.sleep(SOURCE_DELAY)
     return results, jobs
 
 
@@ -461,8 +584,11 @@ def run(sources: list[dict], per_source: int, out: Path, prev_dir: Path | None) 
                     if f.is_file() and not (dst_dir / f.name).exists():
                         shutil.copy2(f, dst_dir / f.name)
 
+    cfg = load_graphql_cfg()
+    client = XGuest(cfg)
     prev_by_id = {it["id"]: it for it in prev_items_list if it.get("id")}
-    results, jobs = collect(sources, per_source, out, prev_by_id)
+    results, jobs = collect(client, sources, per_source, out, prev_by_id)
+    print(f"[render] starting {len(jobs)} card(s)", flush=True)
     asyncio.run(render_cards(jobs, out, out / "avatars"))
 
     fresh = []
@@ -494,7 +620,7 @@ def main() -> int:
     args = ap.parse_args()
     cfg = json.loads(Path(args.sources).read_text(encoding="utf-8"))
     sources = [s for s in cfg.get("sources", []) if s.get("handle")]
-    per_source = int(cfg.get("max_items_per_source", 8))
+    per_source = int(cfg.get("max_items_per_source", 5))
     out = Path(args.out)
     prev = Path(args.prev) if args.prev else None
     payload = run(sources, per_source, out, prev)
